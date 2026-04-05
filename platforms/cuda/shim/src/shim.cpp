@@ -1,5 +1,13 @@
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <list>
+#include <sstream>
+#include <string>
+#include <vector>
 
+#include "xsched/hint.h"
 #include "xsched/xqueue.h"
 #include "xsched/utils/map.h"
 #include "xsched/protocol/def.h"
@@ -17,6 +25,236 @@ namespace xsched::cuda
 {
 
 static utils::ObjectMap<CUevent, std::shared_ptr<CudaEventRecordCommand>> g_events;
+static std::atomic_bool g_cuda_xqueue_reject_calls{false};
+
+namespace {
+
+int64_t MapPreemptModeToLevel(int preempt_mode)
+{
+    switch (preempt_mode)
+    {
+    case PREEMPT_MODE_STOP_SUBMISSION:
+        return kPreemptLevelBlock;
+    case PREEMPT_MODE_DEACTIVATE:
+        return kPreemptLevelDeactivate;
+    case PREEMPT_MODE_INTERRUPT:
+        return kPreemptLevelInterrupt;
+    default:
+        return kPreemptLevelBlock;
+    }
+}
+
+bool LaunchTraceEnabled()
+{
+    static bool enabled = []() {
+        const char *v = std::getenv("XSCHED_TRACE_LAUNCH");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+const char *LaunchTraceFilePath()
+{
+    static const char *path = std::getenv("XSCHED_TRACE_LAUNCH_FILE");
+    return path;
+}
+
+const char *KernelArgMode(void **params, void **extra)
+{
+    if (params != nullptr && extra == nullptr) return "params";
+    if (params == nullptr && extra != nullptr) return "extra";
+    if (params != nullptr && extra != nullptr) return "both";
+    return "none";
+}
+
+std::string LaunchExAttrSummary(const CUlaunchConfig *config)
+{
+    if (config == nullptr || config->attrs == nullptr || config->numAttrs == 0) return "[]";
+    std::ostringstream oss;
+    oss << "[";
+    for (unsigned int i = 0; i < config->numAttrs; ++i) {
+        if (i > 0) oss << ",";
+        oss << static_cast<int>(config->attrs[i].id);
+    }
+    oss << "]";
+    return oss.str();
+}
+
+void EmitLaunchTraceLine(const std::string &line)
+{
+    const char *path = LaunchTraceFilePath();
+    if (path != nullptr && path[0] != '\0') {
+        FILE *fp = std::fopen(path, "a");
+        if (fp != nullptr) {
+            std::fprintf(fp, "%s\n", line.c_str());
+            std::fclose(fp);
+            return;
+        }
+        XWARN("failed to open XSCHED_TRACE_LAUNCH_FILE=%s, falling back to stderr", path);
+    }
+    XINFO("%s", line.c_str());
+}
+
+void TraceLaunchKernel(CUfunction f, CUstream stream, void **params, void **extra,
+                       unsigned int gdx, unsigned int gdy, unsigned int gdz,
+                       unsigned int bdx, unsigned int bdy, unsigned int bdz,
+                       unsigned int shmem)
+{
+    if (!LaunchTraceEnabled()) return;
+    std::ostringstream oss;
+    oss << "TRACE cuLaunchKernel func=" << f
+        << " stream=" << stream
+        << " mode=" << KernelArgMode(params, extra)
+        << " params=" << params
+        << " extra=" << extra
+        << " grid=[" << gdx << "," << gdy << "," << gdz << "]"
+        << " block=[" << bdx << "," << bdy << "," << bdz << "]"
+        << " shm=" << shmem;
+    EmitLaunchTraceLine(oss.str());
+}
+
+void TraceLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **params, void **extra)
+{
+    if (!LaunchTraceEnabled()) return;
+    const char *mode = KernelArgMode(params, extra);
+    unsigned int num_attrs = config == nullptr ? 0 : config->numAttrs;
+    auto attr_summary = LaunchExAttrSummary(config);
+    std::ostringstream oss;
+    oss << "TRACE cuLaunchKernelEx func=" << f
+        << " stream=" << (config == nullptr ? nullptr : config->hStream)
+        << " mode=" << mode
+        << " params=" << params
+        << " extra=" << extra
+        << " numAttrs=" << num_attrs
+        << " attrIds=" << attr_summary;
+    EmitLaunchTraceLine(oss.str());
+}
+
+} // namespace
+
+CUDA_CTRL_FUNC uint64_t CudaXQueueCreate(CUstream stream,
+                                         int preempt_mode,
+                                         int64_t queue_length,
+                                         int64_t sync_interval)
+{
+    XASSERT(stream != nullptr, "cannot enable xsched on the default stream");
+    XResult res = XHintSetScheduler(kSchedulerAppManaged, kPolicyUnknown);
+    XASSERT(res == kXSchedSuccess, "failed to select app-managed scheduler");
+
+    HwQueueHandle hwq = 0;
+    res = CudaQueueCreate(&hwq, stream);
+    XASSERT(res == kXSchedSuccess && hwq != 0, "failed to create CUDA hwq for stream %p", stream);
+
+    auto hwq_shptr = HwQueueManager::Get(hwq);
+    XASSERT(hwq_shptr != nullptr, "failed to look up created hwq 0x" FMT_64X, hwq);
+
+    int64_t level = MapPreemptModeToLevel(preempt_mode);
+    if (level > hwq_shptr->GetMaxSupportedLevel()) {
+        // DIFFERENCE FROM ORIGINAL SIRIUS: latest xsched exposes per-HAL capability limits,
+        // so the compat layer clamps the requested mode instead of blindly forcing it.
+        XWARN("requested preempt mode %d exceeds max supported level %d on stream %p; clamping",
+              preempt_mode, hwq_shptr->GetMaxSupportedLevel(), stream);
+        level = hwq_shptr->GetMaxSupportedLevel();
+    }
+
+    XQueueHandle xq = 0;
+    res = XQueueCreate(&xq, hwq, level, kQueueCreateFlagNone);
+    XASSERT(res == kXSchedSuccess && xq != 0,
+            "failed to create xsched xq for hwq 0x" FMT_64X, hwq);
+
+    res = XQueueSetLaunchConfig(xq, queue_length, sync_interval);
+    XASSERT(res == kXSchedSuccess,
+            "failed to configure launch settings for xq 0x" FMT_64X, xq);
+    return xq;
+}
+
+CUDA_CTRL_FUNC void CudaXQueueDestroy(uint64_t handle)
+{
+    auto xq = XQueueManager::Get(handle);
+    if (xq == nullptr) return;
+
+    HwQueueHandle hwq = 0;
+    auto hwq_shptr = xq->GetHwQueue();
+    if (hwq_shptr != nullptr) hwq = hwq_shptr->GetHandle();
+
+    XResult res = XQueueDestroy(handle);
+    XASSERT(res == kXSchedSuccess, "failed to destroy xq 0x" FMT_64X, handle);
+    if (hwq != 0) {
+        res = HwQueueDestroy(hwq);
+        XASSERT(res == kXSchedSuccess, "failed to destroy hwq 0x" FMT_64X, hwq);
+    }
+}
+
+CUDA_CTRL_FUNC preempt::XQueue *CudaXQueueGet(uint64_t handle)
+{
+    return XQueueManager::Get(handle).get();
+}
+
+CUDA_CTRL_FUNC void CudaXQueuePreempt(CUstream stream, bool sync_hal_queue)
+{
+    auto xq = HwQueueManager::GetXQueue(GetHwQueueHandle(stream));
+    if (xq == nullptr) return;
+    XResult res = XQueueSuspend(xq->GetHandle(),
+                                sync_hal_queue ? kQueueSuspendFlagSyncHwQueue
+                                               : kQueueSuspendFlagNone);
+    XASSERT(res == kXSchedSuccess, "failed to suspend xq 0x" FMT_64X, xq->GetHandle());
+}
+
+CUDA_CTRL_FUNC void CudaXQueueResume(CUstream stream, bool drop_commands)
+{
+    auto xq = HwQueueManager::GetXQueue(GetHwQueueHandle(stream));
+    if (xq == nullptr) return;
+    XResult res = XQueueResume(xq->GetHandle(),
+                               drop_commands ? kQueueResumeFlagDropCommands
+                                             : kQueueResumeFlagNone);
+    XASSERT(res == kXSchedSuccess, "failed to resume xq 0x" FMT_64X, xq->GetHandle());
+}
+
+CUDA_CTRL_FUNC void CudaSyncBlockingXQueues()
+{
+    WaitBlockingXQueues();
+}
+
+CUDA_CTRL_FUNC void CudaXQueueSetPriority(CUstream stream, Prio priority)
+{
+    auto xq = HwQueueManager::GetXQueue(GetHwQueueHandle(stream));
+    if (xq == nullptr) return;
+    XResult res = XHintPriority(xq->GetHandle(), priority);
+    XASSERT(res == kXSchedSuccess, "failed to set priority on xq 0x" FMT_64X, xq->GetHandle());
+}
+
+CUDA_CTRL_FUNC void CudaXQueueSetBandwidth(CUstream stream, Bwidth bdw)
+{
+    auto xq = HwQueueManager::GetXQueue(GetHwQueueHandle(stream));
+    if (xq == nullptr) return;
+    // DIFFERENCE FROM ORIGINAL SIRIUS: latest xsched has no standalone bandwidth hint.
+    // The closest upstream control is utilization, so the compat layer maps bandwidth to it.
+    Utilization util = std::clamp<int32_t>(bdw, UTILIZATION_MIN, UTILIZATION_MAX);
+    XResult res = XHintUtilization(xq->GetHandle(), util);
+    XASSERT(res == kXSchedSuccess,
+            "failed to set utilization hint on xq 0x" FMT_64X, xq->GetHandle());
+}
+
+CUDA_CTRL_FUNC void CudaXQueueSetReject(bool reject)
+{
+    g_cuda_xqueue_reject_calls.store(reject, std::memory_order_relaxed);
+}
+
+CUDA_CTRL_FUNC bool CudaXQueueQueryReject()
+{
+    return g_cuda_xqueue_reject_calls.load(std::memory_order_relaxed);
+}
+
+CUDA_CTRL_FUNC bool CudaXQueueSync(uint64_t handle)
+{
+    return XQueueWaitAll(handle) == kXSchedSuccess;
+}
+
+// --- NCCL stream guessing (no-op, NCCL abort is done via ProcessGroupNCCL) ---
+CUDA_CTRL_FUNC void CudaGuessNcclBegin() {}
+CUDA_CTRL_FUNC void CudaGuessNcclEnd() {}
+CUDA_CTRL_FUNC bool CudaIsGuessNcclBegined() { return false; }
+CUDA_CTRL_FUNC void CudaNcclSteamGet(std::vector<CUstream> &nccl_stream_ret) { nccl_stream_ret.clear(); }
 
 void WaitBlockingXQueues()
 {
@@ -44,6 +282,8 @@ CUresult XLaunchKernel(CUfunction f,
     XDEBG("XLaunchKernel(func: %p, stream: %p, grid: [%u, %u, %u], block: [%u, %u, %u], "
           "shm: %u, params: %p, extra: %p)", f, stream, gdx, gdy, gdz, bdx, bdy, bdz,
           shmem, params, extra);
+    TraceLaunchKernel(f, stream, params, extra, gdx, gdy, gdz, bdx, bdy, bdz, shmem);
+    if (CudaXQueueQueryReject()) return CUDA_SUCCESS;
 
     if (stream == nullptr) {
         WaitBlockingXQueues();
@@ -64,6 +304,10 @@ CUresult XLaunchKernel(CUfunction f,
 CUresult XLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **params, void **extra)
 {
     XDEBG("XLaunchKernelEx(cfg: %p, func: %p, params: %p, extra: %p)", config, f, params, extra);
+    TraceLaunchKernelEx(config, f, params, extra);
+    if (CudaXQueueQueryReject()) return CUDA_SUCCESS;
+    // DIFFERENCE FROM ORIGINAL SIRIUS: old Sirius forwarded cuLaunchKernelEx straight to CUDA.
+    // The latest VRAM compat path intentionally queues LaunchEx on registered streams as well.
     if (config == nullptr) return Driver::LaunchKernelEx(config, f, params, extra);
 
     CUstream stream = config->hStream;
@@ -84,6 +328,7 @@ CUresult XLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **para
 
 CUresult XLaunchHostFunc(CUstream stream, CUhostFn fn, void *data)
 {
+    if (CudaXQueueQueryReject()) return CUDA_SUCCESS;
     if (stream == 0) {
         WaitBlockingXQueues();
         return Driver::LaunchHostFunc(stream, fn, data);
@@ -110,6 +355,7 @@ CUresult XEventQuery(CUevent event)
 CUresult XEventRecord(CUevent event, CUstream stream)
 {
     XDEBG("XEventRecord(event: %p, stream: %p)", event, stream);
+    if (CudaXQueueQueryReject()) return CUDA_SUCCESS;
     if (event == nullptr) return Driver::EventRecord(event, stream);
 
     CUresult result;
@@ -135,6 +381,7 @@ CUresult XEventRecord(CUevent event, CUstream stream)
 CUresult XEventRecordWithFlags(CUevent event, CUstream stream, unsigned int flags)
 {
     XDEBG("XEventRecordWithFlags(event: %p, stream: %p, flags: %u)", event, stream, flags);
+    if (CudaXQueueQueryReject()) return CUDA_SUCCESS;
     if (event == nullptr) return Driver::EventRecordWithFlags(event, stream, flags);
 
     CUresult result;
@@ -172,6 +419,7 @@ CUresult XEventSynchronize(CUevent event)
 CUresult XStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags)
 {
     XDEBG("XStreamWaitEvent(stream: %p, event: %p, flags: %u)", stream, event, flags);
+    if (CudaXQueueQueryReject()) return CUDA_SUCCESS;
     if (event == nullptr)return Driver::StreamWaitEvent(stream, event, flags);
 
     auto xevent = g_events.Get(event, nullptr);
