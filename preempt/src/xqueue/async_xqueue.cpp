@@ -195,3 +195,13 @@ void AsyncXQueue::SetLaunchConfig(int64_t threshold, int64_t batch_size)
     SchedAgent::SendEvent(std::make_shared<XQueueConfigUpdateEvent>(kHandle, kDevice, level_,
         launch_worker_->GetThreshold(), launch_worker_->GetBatchSize()));
 }
+
+size_t AsyncXQueue::Clear(std::function<bool(std::shared_ptr<XCommand>)> filter)
+{
+    return cmd_buf_->Clear(std::move(filter));
+}
+
+size_t AsyncXQueue::GetSize()
+{
+    return cmd_buf_->GetSize();
+}

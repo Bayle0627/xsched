@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 
 #include "xsched/types.h"
@@ -44,6 +45,14 @@ public:
     /// @param threshold The new in-flight command threshold, <= 0 means no change.
     /// @param batch_size The new command batch size, <= 0 means no change.
     virtual void SetLaunchConfig(int64_t threshold, int64_t batch_size) = 0;
+
+    /// @brief Remove pending commands matching the filter.
+    /// @param filter Returns true for commands that should be removed.
+    /// @return Number of commands removed.
+    virtual size_t Clear(std::function<bool(std::shared_ptr<XCommand>)> filter) = 0;
+
+    /// @brief Get number of pending commands.
+    virtual size_t GetSize() = 0;
 
     XQueueImplType           GetImplType() const { return kImplType; }
     XDevice                  GetDevice()   const { return kDevice;   }

@@ -99,6 +99,28 @@ void CommandBuffer::DropAll()
     cmds_.clear();
 }
 
+size_t CommandBuffer::Clear(std::function<bool(std::shared_ptr<XCommand>)> filter)
+{
+    std::lock_guard<std::mutex> lock(mtx_);
+    size_t removed = 0;
+    for (auto it = cmds_.begin(); it != cmds_.end(); ) {
+        if (filter(*it)) {
+            (*it)->SetState(kCommandStateCompleted);
+            it = cmds_.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+size_t CommandBuffer::GetSize()
+{
+    std::lock_guard<std::mutex> lock(mtx_);
+    return cmds_.size();
+}
+
 std::shared_ptr<XQueueWaitAllCommand> CommandBuffer::EnqueueXQueueWaitAllCommand()
 {
     std::unique_lock<std::mutex> lock(mtx_);

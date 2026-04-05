@@ -32,6 +32,9 @@ public:
     virtual void SetPreemptLevel(XPreemptLevel level) override;
     virtual void SetLaunchConfig(int64_t threshold, int64_t batch_size) override;
 
+    virtual size_t Clear(std::function<bool(std::shared_ptr<XCommand>)> filter) override;
+    virtual size_t GetSize() override;
+
 private:
     XPreemptLevel level_;
     const std::shared_ptr<CommandBuffer> cmd_buf_ = nullptr;

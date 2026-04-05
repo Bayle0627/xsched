@@ -30,6 +30,14 @@ public:
     void DropAll();
     std::shared_ptr<XQueueWaitAllCommand> EnqueueXQueueWaitAllCommand();
 
+    /// @brief Remove commands matching the filter from the buffer.
+    /// @param filter Returns true for commands that should be removed.
+    /// @return Number of commands removed.
+    size_t Clear(std::function<bool(std::shared_ptr<XCommand>)> filter);
+
+    /// @brief Get number of pending commands in the buffer.
+    size_t GetSize();
+
 private:
     const XQueueHandle kXQueueHandle;
 

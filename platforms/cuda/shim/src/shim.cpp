@@ -18,6 +18,7 @@
 #include "xsched/cuda/hal/common/levels.h"
 #include "xsched/cuda/hal/level1/cuda_queue.h"
 #include "xsched/cuda/hal/common/cuda_command.h"
+#include "xsched/cuda/shim/xctrl.h"
 
 using namespace xsched::preempt;
 
